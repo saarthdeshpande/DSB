@@ -94,7 +94,7 @@ def on_test_start(environment, **kwargs):
 #                         RPS LOGGING + SOCKET
 # ========================================================================
 
-def send_dict_via_socket(dictionary, host="localhost", port=8001):
+def send_dict_via_socket(dictionary, host="localhost", port=8002):
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         client.connect((host, port))
