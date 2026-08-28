@@ -2,23 +2,25 @@ import argparse
 import glob
 import logging
 import os
+import re
 import shlex
 import subprocess
 import threading
 import time
 import yaml
-import re
-import sys
-
-logging.basicConfig(level=logging.INFO, stream=sys.stdout)
 
 from utils import interval_string_to_seconds
+
+logging.basicConfig(level=logging.INFO)
 
 hpa_config_file = "hpa_config.yaml"
 # wrk2file_path = "../wrk2/scripts/social-network/compose-post-gpt.lua"
 locustfile_path = "./locustfile.py"
 locust_venv = "./venv/bin"
-frontend_ip = "128.110.96.70:32000"  # <b>node's</b> internal IP
+frontend_ip = "128.110.96.91:32000"  # <b>node's</b> internal IP
+
+DEF_all = {"req": {"cpu": "500m", "memory": "128Mi"},
+           "lim": {"cpu": "1000m", "memory": "256Mi"}}
 
 microservices = []
 
@@ -37,16 +39,11 @@ LiteralDumper.ignore_aliases = lambda *args: True
 yaml_width = 4096
 
 
-def create_hpa_yaml(args):
+def create_hpa_yaml(args, manifest_file="manifest.yaml"):
     global microservices
 
     # Default resources for all (stateless-ish) services
     # This is a safe baseline that matches typical SocialNetwork setups.
-    DEF_all = {
-        "req": {"cpu": "500m", "memory": "64Mi"},
-        "lim": {"cpu": "1000m", "memory": "128Mi"},
-    }
-
     # Service-specific HPA tuning (p99-oriented)
     # Lower targets for latency-critical / cache tiers, slightly higher for auxiliary services.
     service_cpu_target = {
@@ -181,11 +178,13 @@ def create_hpa_yaml(args):
                     for k in ("containers", "initContainers"):
                         for c in spec.get(k, []) or []:
                             r = c.setdefault("resources", {})
-                            rq, lm = r.setdefault("requests", {}), r.setdefault("limits", {})
-                            rq["cpu"] = DEF["req"]["cpu"]
-                            rq["memory"] = DEF["req"]["memory"]
-                            lm["cpu"] = DEF["lim"]["cpu"]
-                            lm["memory"] = DEF["lim"]["memory"]
+                            rq = r.setdefault("requests", {})
+                            lm = r.setdefault("limits", {})
+
+                            rq.setdefault("cpu", DEF["req"]["cpu"])
+                            rq.setdefault("memory", DEF["req"]["memory"])
+                            lm.setdefault("cpu", DEF["lim"]["cpu"])
+                            lm.setdefault("memory", DEF["lim"]["memory"])
 
                     # Do not attach HPA to stateful/infra components
                     if any(kw in name for kw in HPA_SKIP_KEYWORDS):
@@ -224,8 +223,9 @@ def create_hpa_yaml(args):
                     #         }
                     #     )
 
+                    microservices.append(name)
+
                     if metrics:
-                        microservices.append(name)
                         pMin, pMax = service_min_max.get(name, (1, 20))
 
                         docs.append(
@@ -257,8 +257,6 @@ def create_hpa_yaml(args):
             Dumper=LiteralDumper,
             width=yaml_width,
         )
-
-    return DEF_all
 
 # def create_hpa_yaml(args):
 #     global microservices
@@ -331,55 +329,48 @@ def create_hpa_yaml(args):
 #             width=yaml_width
 #         )
 
+
 def parse_quantity(quantity):
-    """
-    Parse kubernetes resource quantity to raw value.
-    m -> milli (values / 1000)
-    Ki -> 1024
-    Mi -> 1024^2
-    Gi -> 1024^3
-    """
+    """Parse a Kubernetes CPU or memory quantity into its raw value."""
     if not quantity:
         return 0
-    
-    # Handle millicores
+
     if quantity.endswith('m'):
         return int(quantity[:-1])
-    
-    # Handle limits (bytes)
+
     multipliers = {
         'Ki': 1024,
         'Mi': 1024 ** 2,
         'Gi': 1024 ** 3,
-        'Ti': 1024 ** 4
+        'Ti': 1024 ** 4,
     }
-    
     for suffix, multiplier in multipliers.items():
         if quantity.endswith(suffix):
             return int(quantity[:-len(suffix)]) * multiplier
-            
-    # Plain integer
+
     return int(quantity)
 
-def get_k8s_metrics(microservice, DEF_all):
-    # 1. Get HPA metadata from text output (single call for age, ref, replicas, thresholds)
+
+def get_k8s_metrics(microservice):
     hpa_cmd = f"kubectl get hpa {microservice} --no-headers"
     hpa_res = subprocess.run(hpa_cmd, shell=True, capture_output=True, text=True)
 
-    ref, min_pods, max_pods, replicas, age = f"Deployment/{microservice}", -1, -1, 0, "<none>"
+    ref, min_pods, max_pods, replicas, age = (
+        f"Deployment/{microservice}", -1, -1, 0, "<none>"
+    )
     cpu_target, mem_target = -1, -1
 
     if hpa_res.returncode == 0 and hpa_res.stdout.strip():
         parts = hpa_res.stdout.strip().split()
-        if len(parts) >= 8:
-            ref, min_pods, max_pods, replicas, age = parts[1], parts[-4], parts[-3], parts[-2], parts[-1]
-            targets_str = " ".join(parts[2:-4])
-            thresholds = re.findall(r'/(\d+)%', targets_str)
-            cpu_target = thresholds[0] if len(thresholds) >= 1 else -1
-            mem_target = thresholds[1] if len(thresholds) >= 2 else -1
+        ref, min_pods, max_pods, replicas, age = (
+            parts[1], parts[-4], parts[-3], parts[-2], parts[-1]
+        )
+        targets_str = " ".join(parts[2:-4])
+        thresholds = re.findall(r'/(\d+)%', targets_str)
+        cpu_target = thresholds[0] if len(thresholds) >= 1 else -1
+        mem_target = thresholds[1] if len(thresholds) >= 2 else -1
 
-    # 2. Get actual usage via kubectl top
-    top_cmd = f"kubectl top pods -l service={microservice} --no-headers"
+    top_cmd = f"kubectl top pods -l app={microservice} --no-headers"
     top_res = subprocess.run(top_cmd, shell=True, capture_output=True, text=True)
 
     cpu_sum, mem_sum, pod_count = 0, 0, 0
@@ -396,22 +387,30 @@ def get_k8s_metrics(microservice, DEF_all):
     cpu_util = int((cpu_avg / parse_quantity(DEF_all["req"]["cpu"])) * 100)
     mem_util = int((mem_avg / parse_quantity(DEF_all["req"]["memory"])) * 100)
 
-    return f"{microservice} {ref} cpu: {cpu_util}%/{cpu_target}% memory: {mem_util}%/{mem_target}% {min_pods} {max_pods} {replicas} {age}"
+    return (f"{microservice} {ref} cpu: {cpu_util}%/{cpu_target}% "
+            f"memory: {mem_util}%/{mem_target}% "
+            f"{min_pods} {max_pods} {replicas} {age}")
 
-def record_hpa_numbers(microservice, metric, duration, DEF_all):
+
+def record_hpa_numbers(microservice, metric, duration):
     start_time = time.time()
     duration_in_seconds = interval_string_to_seconds(duration)
+    output_filename = f"{metric}/{microservice}.txt"
 
     try:
-        output_filename = f"{metric}/{microservice}.txt"
         with open(output_filename, "w") as hpa_output_file:
             hpa_output_file.write("NAME REFERENCE TARGETS MINPODS MAXPODS REPLICAS AGE\n")
             while time.time() - start_time < duration_in_seconds:
-                line = get_k8s_metrics(microservice, DEF_all)
+                line = get_k8s_metrics(microservice)
                 if line:
+                    if line.endswith("<none>"):
+                        elapsed = int(time.time() - start_time)
+                        m, s = divmod(elapsed, 60)
+                        computed_age = f"{m}m{s}s" if m else f"{s}s"
+                        line = line[:-len("<none>")] + computed_age
                     hpa_output_file.write(line)
                     hpa_output_file.write("\n")
-                    hpa_output_file.flush()  # Flush after each write
+                    hpa_output_file.flush()
                 time.sleep(15)
 
         if os.path.exists(output_filename) and os.stat(output_filename).st_size == 0:
@@ -428,18 +427,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-c", "--cpu", default=False, action='store_true')
     parser.add_argument("-m", "--memory", default=False, action='store_true')
+    parser.add_argument("-e", "--erlang", default=False, action='store_true')
     parser.add_argument("-r", "--realtime", default=False, action='store_true')
     parser.add_argument("-t", "--time", default="10m")
 
     args = parser.parse_args()
-    DEF_all = create_hpa_yaml(args)
+    create_hpa_yaml(args)
 
-    # Always force metric to cpu_memory_ for uniform collection
     metric = "cpu_memory_"
-
-    if not getattr(args, "cpu", False) and not getattr(args, "memory", False):
-        logging.warning(f"No metrics specified in args.")
-        exit(-1)
 
     hpaApplyCmd = f"kubectl apply -f {hpa_config_file}"
     hpaApplyProcess = subprocess.Popen(hpaApplyCmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -447,6 +442,8 @@ def main():
 
     print("Applied app config. Sleeping for 60s while resources provisioned.")
     time.sleep(60)
+    if not os.path.exists(metric):
+        os.makedirs(metric)
     # portFwdCmd = "kubectl port-forward svc/nginx-thrift 32000:8080"
     # print("Enabling port forwarding.")
     # portFwdProcess = subprocess.Popen(portFwdCmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -455,13 +452,9 @@ def main():
     # print("Enabled port forwarding.")
     print("Collecting HPA data.")
 
-    # Ensure directory exists
-    if not os.path.exists(metric):
-        os.makedirs(metric)
-
     threads = []
     for hpa in microservices:
-        thread = threading.Thread(target=record_hpa_numbers, args=(hpa, metric, args.time, DEF_all))
+        thread = threading.Thread(target=record_hpa_numbers, args=(hpa, metric, args.time))
         # thread.start()
         threads.append(thread)
     # print("Starting HPA threads.")
@@ -474,7 +467,11 @@ def main():
     #     logging.info(f"Thread {i + 1}/{len(threads)} completed")
     # wrk2Process = None
     locustProcess = None
-    flags = f"--headless -u 1000 -r 100 -t {args.time} -d {metric}"
+    if args.erlang is False:
+        flags = "--headless"
+    else:
+        flags = "--autostart --web-port 8090"
+    flags += f" -u 100 -r 1 -t {args.time} -d {metric}"
     if args.realtime is True:
         flags += " --realtime"
     try:
