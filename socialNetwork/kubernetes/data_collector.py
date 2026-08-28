@@ -471,7 +471,7 @@ def main():
         flags = "--headless"
     else:
         flags = "--autostart --web-port 8090"
-    flags += f" -u 100 -r 1 -t {args.time} -d {metric}"
+    flags += f" -u 1000 -r 100 -t {args.time} -d {metric}"
     if args.realtime is True:
         flags += " --realtime"
     try:
