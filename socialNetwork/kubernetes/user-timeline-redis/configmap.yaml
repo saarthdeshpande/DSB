@@ -8,6 +8,8 @@ metadata:
     socialnetwork/service: user-timeline-redis
 data:
   redis.conf: |    
+    maxmemory 100mb
+    maxmemory-policy allkeys-lru
     io-threads 1
     io-threads-do-reads yes
     port 6379
