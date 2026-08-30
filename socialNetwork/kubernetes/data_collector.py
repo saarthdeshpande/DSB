@@ -369,6 +369,14 @@ def get_k8s_metrics(microservice):
         thresholds = re.findall(r'/(\d+)%', targets_str)
         cpu_target = thresholds[0] if len(thresholds) >= 1 else -1
         mem_target = thresholds[1] if len(thresholds) >= 2 else -1
+     else:
+        # No HPA (e.g. COLA is managing replicas) — read from deployment spec
+        dep_res = subprocess.run(
+            f"kubectl get deployment {microservice} -o jsonpath='{{.spec.replicas}}'",
+            shell=True, capture_output=True, text=True
+        )
+        if dep_res.returncode == 0 and dep_res.stdout.strip():
+            replicas = dep_res.stdout.strip()
 
     top_cmd = f"kubectl top pods -l app={microservice} --no-headers"
     top_res = subprocess.run(top_cmd, shell=True, capture_output=True, text=True)
