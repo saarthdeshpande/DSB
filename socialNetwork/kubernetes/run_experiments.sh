@@ -29,12 +29,12 @@ do
       echo "Executing: python data_collector.py $flag -t $duration --realtime"
       python data_collector.py $flag -t $duration --realtime
       echo "Loop completed. Creating datasets."
-      python data_process.py -t $duration -r
+      python data_process.py -t $duration -v new
     else
       echo "Executing: python data_collector.py $flag -t $duration"
       python data_collector.py $flag -t $duration
       echo "Loop completed. Creating datasets."
-      python data_process.py -t $duration
+      python data_process.py -t $duration -v new
     fi
     echo "Exit code: $?"
 done
