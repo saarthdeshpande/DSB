@@ -17,7 +17,10 @@ hpa_config_file = "hpa_config.yaml"
 # wrk2file_path = "../wrk2/scripts/social-network/compose-post-gpt.lua"
 locustfile_path = "./locustfile.py"
 locust_venv = "./venv/bin"
-frontend_ip = "128.110.96.91:32000"  # <b>node's</b> internal IP
+frontend_ip = subprocess.check_output(
+    "kubectl get nodes -l node-role.kubernetes.io/control-plane "
+    "-o jsonpath='{.items[0].status.addresses[?(@.type==\"InternalIP\")].address}'",
+    shell=True, text=True).strip() + ":32000"
 
 DEF_all = {"req": {"cpu": "500m", "memory": "128Mi"},
            "lim": {"cpu": "1000m", "memory": "256Mi"}}
