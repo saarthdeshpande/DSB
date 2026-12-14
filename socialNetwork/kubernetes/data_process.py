@@ -4,8 +4,9 @@
 # In[163]:
 
 
+from collections import defaultdict
 from functools import reduce
-from utils import interval_string_to_seconds
+from utils import interval_string_to_seconds, parse_vpa_output, VPA_COLUMNS
 
 import argparse
 import glob
@@ -28,125 +29,29 @@ print(f"Reading all metric folders in {os.getcwd()}")
 for metric_folder_name in metric_folders:
     for filename in glob.glob(f"{metric_folder_name}/*.txt"):
         if not filename.endswith('rps.txt'):
+            service_name = filename.split('/')[1].split('.')[0]
             with open(filename, 'r') as file:
                 lines = file.readlines()
-                metric_values = []
-                metric_names = []
-                multiple_metric_values = {}
-                replicas = []
+                columns = defaultdict(list)
                 times = []
-                thresholds = []
-
-                multiple_metrics = metric_folder_name.count('_') > 1
-                if multiple_metrics is True:
-                    metric_names = list(filter(None, metric_folder_name.split("_")))
 
                 # Parse each line
                 for index, line in enumerate(lines[1:]):  # Skip the header line
                     parts = line.split()
-                    # print(parts)
                     if index == 0 and parts[len(parts) - 1].startswith('5'):
                         continue
-                    if args.version == "old":
-                        if len(parts) == 7: # single metric
-                            metric_match = re.search(r'(-?\d+)%/(-?\d+)%|(<unknown>)/(-?\d+)%', parts[2])
-                            if metric_match:
-                                metric_value = metric_match.group(1) or metric_match.group(3)
-                                try:
-                                    metric_value = int(metric_value)
-                                except (ValueError, TypeError):
-                                    metric_value = None
-                                if len(thresholds) == 0:
-                                    threshold = metric_match.group(2) or metric_match.group(4)
-                                    if len(thresholds) == 0:
-                                        thresholds = [int(threshold)] if threshold else []
-                            else:
-                                metric_value = None
-                            metric_values.append(metric_value)
+                    parsed = parse_vpa_output(parts)
+                    if parsed is None:
+                        continue
+                    values, timestamp = parsed
+                    for column in VPA_COLUMNS:
+                        columns[column].append(values[column])
+                    times.append(timestamp)
 
-                        else:
-                            n_metrics = len(parts) - 6
-                            thresholds = [None] * n_metrics
-                            for metric_number in range(n_metrics):
-                                metric_match = re.search(r'(-?\d+)%/(-?\d+)%|(<unknown>)/(-?\d+)%', parts[2 + metric_number])
-
-                                if metric_match:
-                                    metric_value = metric_match.group(1) or metric_match.group(3)
-                                    try:
-                                        metric_value = int(metric_value)
-                                    except (ValueError, TypeError):
-                                        metric_value = None
-                                    if thresholds[n_metrics - 1] is None:
-                                        threshold = metric_match.group(2) or metric_match.group(4)
-                                        thresholds[metric_number] = int(threshold) if threshold else None
-                                else:
-                                    metric_value = None
-                                if metric_names[metric_number] in multiple_metric_values.keys():
-                                    multiple_metric_values[metric_names[metric_number]].append(metric_value)
-                                else:
-                                    multiple_metric_values[metric_names[metric_number]] = [metric_value]
-                    elif args.version == "new":
-                        n_metrics = (len(parts) - 6) // 2  # Calculate metrics based on new structure
-                        thresholds = [None] * n_metrics
-
-                        for metric_number in range(n_metrics):
-                            # Extract metric name and value from paired elements
-                            name_index = 2 + (2 * metric_number)
-                            value_index = 3 + (2 * metric_number)
-
-                            metric_name = parts[name_index].rstrip(':')  # Remove trailing colon
-                            value_part = parts[value_index]
-
-                            # Pattern matching for metric values
-                            metric_match = re.search(r'(-?\d+)%/(-?\d+)%|(<unknown>)/(-?\d+)%', value_part)
-                            if metric_match:
-                                metric_value = metric_match.group(1) or metric_match.group(3)
-                                try:
-                                    metric_value = int(metric_value)
-                                except (ValueError, TypeError):
-                                    metric_value = None
-                                threshold = metric_match.group(2) or metric_match.group(4)
-                                thresholds[metric_number] = int(threshold) if threshold else None
-                            else:
-                                metric_value = None
-
-                            metric_names.append(metric_name)
-                            metric_values.append(metric_value)
-                            # Store in metric dictionary
-                            if metric_name in multiple_metric_values:
-                                multiple_metric_values[metric_name].append(metric_value)
-                            else:
-                                multiple_metric_values[metric_name] = [metric_value]
-                    print(parts)
-                    replica = int(parts[len(parts) - 2])
-                    time = parts[len(parts) - 1]
-                    replicas.append(replica)
-                    times.append(time)
-
-                if multiple_metrics is True:
-                    metric_keys = []
-                    for metric_number in range(n_metrics):
-                        metric_keys.append(metric_names[metric_number] + "_" + filename.split('/')[1].split('.')[0])
-
-                    metric_dict = {}
-                    for index, key in enumerate(metric_keys):
-                        metric_dict[key] = multiple_metric_values[metric_names[index]]
-                        metric_dict[metric_names[index] + "_" + filename.split('/')[1].split('.')[0] + "_scaling_threshold"] = thresholds[index]
-
-                    updated_dict = dict(metric_dict, **{f"replicas_{filename.split('/')[1].split('.')[0]}": replicas, 'time': times})
-
-                    df = pd.DataFrame(updated_dict)
-                else:
-                    # print(metric_values, replicas, times, filename)
-                    df = pd.DataFrame({
-                        f"{metric_folder_name + filename.split('/')[1].split('.')[0]}": metric_values,
-                        f"replicas_{filename.split('/')[1].split('.')[0]}": replicas,
-                        'time': times
-                    })
-
-                    # Add the scaling threshold column
-                    df[f"{metric_folder_name + filename.split('/')[1].split('.')[0]}_scaling_threshold"] = thresholds[0]
-                # Display the DataFrame
+                df = pd.DataFrame(dict(
+                    {f"{column}_{service_name}": columns[column] for column in VPA_COLUMNS},
+                    time=times
+                ))
                 dfs[metric_folder_name].append(df)
 
 print("Read successful.")
@@ -383,12 +288,12 @@ def custom_sort_key(x):
 
 combined_microservices_dataframes = {}
 
-print("Merging HPA and RPS dataframes.")
+print("Merging VPA and RPS dataframes.")
 for metric_folder_name in metric_folders:
     combined_microservices_dataframes[metric_folder_name] = merge_dfs(dfs[metric_folder_name]) # timestamps are lexicographically sorted
     combined_microservices_dataframes[metric_folder_name] = combined_microservices_dataframes[metric_folder_name].sort_values('time', key=lambda x: x.map(custom_sort_key))
     combined_microservices_dataframes[metric_folder_name] = combined_microservices_dataframes[metric_folder_name].reset_index(drop=True)
-print("HPA and RPS merge successful.")
+print("VPA and RPS merge successful.")
 
 datasets = {}
 
