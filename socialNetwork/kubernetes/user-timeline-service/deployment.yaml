@@ -24,7 +24,11 @@ spec:
         ports:
         - containerPort: 9090
         command: 
-        - UserTimelineService        
+        - UserTimelineService
+        lifecycle:
+          postStart:
+            exec:
+              command: [ "prlimit", "--pid", "1", "--nofile=65536:" ]
         volumeMounts:
         - name: user-timeline-service-config
           mountPath: /social-network-microservices/config/jaeger-config.yml
